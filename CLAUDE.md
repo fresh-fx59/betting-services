@@ -20,17 +20,18 @@ This is a Spring Boot 3.4 microservice for handling betting operations with even
 
 This service implements the Transactional Outbox pattern for reliable event publishing:
 
-1. **BetService** (`BetServiceImpl.java:27-77`) handles bet placement in a single transaction:
+1. **BetService** (`BetServiceImpl.placeBet`) handles bet placement in a single transaction:
    - Saves the `Bet` entity to the `bets` table
    - Saves an `OutboxEvent` entity to the `outbox_events` table with status `PENDING`
    - Both operations commit atomically
+   - After the outbox save, calls `JackpotContributionService.contribute` and `JackpotRewardService.evaluate` for the saved bet (jackpot pool and reward logic; settings under `jackpot.*` in `application.properties`)
 
 2. **OutboxEvent** (`OutboxEvent.java`) tracks events to be published to Kafka:
    - Status lifecycle: `PENDING` → `PUBLISHED` or `FAILED`
    - Includes retry tracking (max 3 retries) and error messages
    - Query method (`findPendingEvents`) retrieves PENDING events and FAILED events below retry limit
 
-3. **OutboxPublisher** (`OutboxPublisher.java:27-81`) is a scheduled service that:
+3. **OutboxPublisher** (`OutboxPublisher.publishPendingEvents`) is a scheduled service that:
    - Runs every 5 seconds (`@Scheduled(fixedDelay = 5000)`)
    - Polls for pending/retryable events via `OutboxEventRepository.findPendingEvents()`
    - Publishes each event to Kafka topic `jackpot-bets` using `KafkaTemplate`
@@ -44,7 +45,7 @@ This service implements the Transactional Outbox pattern for reliable event publ
 - `service/` - Business logic (bet placement with outbox)
 - `repository/` - JPA repositories for database access
 - `entity/` - JPA entities (`Bet`, `OutboxEvent`)
-- `model/` - DTOs for API contracts (`BetRequest`, `BetResponse`, `BetMessage`)
+- `model/` - DTOs and API contracts (`BetDto` is both request and response body, `BetMessage` is the Kafka payload, `ApiResponse<T>` wraps every response, plus the `Jackpot*Dto` classes)
 - `config/` - Spring configuration (`AppConfig` with scheduling enabled)
 
 ## Development Commands
@@ -114,15 +115,15 @@ docker-compose logs -f
 
 ```bash
 # List topics
-docker-compose exec kafka kafka-topics --bootstrap-server localhost:9093 --list
+docker-compose exec kafka kafka-topics --bootstrap-server localhost:9092 --list
 
 # Create a new topic
-docker-compose exec kafka kafka-topics --bootstrap-server localhost:9093 \
+docker-compose exec kafka kafka-topics --bootstrap-server localhost:9092 \
   --create --topic new-topic --partitions 3 --replication-factor 1
 
 # Consume messages from jackpot-bets topic
 docker-compose exec kafka kafka-console-consumer \
-  --bootstrap-server localhost:9093 \
+  --bootstrap-server localhost:9092 \
   --topic jackpot-bets \
   --from-beginning
 ```
@@ -160,21 +161,27 @@ curl -X POST http://localhost:8081/api/v1/bets \
 **Example Response:**
 ```json
 {
-  "betId": 1,
-  "userId": 123,
-  "jackpotId": 456,
-  "betAmount": 50.00,
-  "createdAt": "2025-10-21T20:30:00",
-  "message": "Bet placed successfully"
+  "data": {
+    "id": 1,
+    "userId": 123,
+    "jackpotId": 456,
+    "betAmount": 50.00,
+    "createdAt": "<LocalDateTime>"
+  },
+  "message": "Bet placed successfully",
+  "success": true
 }
 ```
 
+The status is `201 Created` and the body is `ApiResponse<BetDto>`. The JSON format of `createdAt` depends on the `ObjectMapper` bean in `AppConfig`.
+
 **Data Flow:**
-1. API receives bet request → Saves to `bets` table
+1. API receives bet request → `placeBet` saves to `bets` table
 2. Same transaction → Creates record in `outbox_events` table with status `PENDING`
 3. Scheduled job (every 5s) → Reads pending events from outbox
 4. Publishes to Kafka → Sends message to `jackpot-bets` topic
 5. Marks as published → Updates outbox status to `PUBLISHED`
+6. In the same `placeBet` call, after the outbox save → records the jackpot contribution and evaluates a jackpot reward
 
 ## Database Configuration
 
@@ -185,7 +192,7 @@ The service uses PostgreSQL with the following defaults (configurable via enviro
 - Password: `betting_password`
 - Port: 5432
 
-JPA is configured with `spring.jpa.hibernate.ddl-auto=update`, so schema changes are applied automatically on startup.
+JPA is configured with `spring.jpa.hibernate.ddl-auto=create-drop`: the schema is created on startup and dropped on shutdown, so all rows are lost whenever the app stops. There are no migrations.
 
 ## Kafka Configuration
 
